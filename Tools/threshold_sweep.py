@@ -1,7 +1,7 @@
 import json
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import core.candidates as c
+import Core.candidates as c
 from Tests.test_candidates import CLEAR_COMMANDS, AMBIGUOUS_COMMANDS
 
 

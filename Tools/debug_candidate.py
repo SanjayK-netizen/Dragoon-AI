@@ -1,4 +1,4 @@
-from core.candidates import generate_and_score
+from Core.candidates import generate_and_score
 import json
 
 def show(text):

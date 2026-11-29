@@ -15,7 +15,7 @@ import shlex
 from enum import Enum
 from typing import Any, Callable, Dict, Optional
 
-from core.hardening import should_block_command, validate_tool_payload
+from Core.hardening import should_block_command, validate_tool_payload
 from Tools.register import REGISTRY, TOOL_SCHEMAS
 
 logger = logging.getLogger("dragoon")
@@ -82,29 +82,61 @@ def _parse_tool_call(text: str, tool_registry: Optional[Dict[str, Callable[..., 
             "args": {"value": f"{addition_match.group(1)} + {addition_match.group(2)}"},
         }
 
+    percent_match = re.search(
+        r"(?:what(?:'s| is)\s+)?(\d+(?:\.\d+)?)\s*%\s+of\s+(\d+(?:\.\d+)?)",
+        text,
+        re.IGNORECASE,
+    )
+    if percent_match:
+        percent, value = percent_match.groups()
+        return {
+            "tool": "calculate",
+            "args": {"value": f"({percent} / 100) * {value}"},
+        }
+
     if not text.strip().startswith("Use ") and (
-        "calculate" in lowered or any(op in lowered for op in ["+", "-", "*", "/", "%"])
+        "calculate" in lowered
+        or "compute" in lowered
+        or "square root" in lowered
+        or "sqrt" in lowered
+        or any(op in lowered for op in ["+", "-", "*", "/", "%", " plus ", " minus ", " times "])
     ):
         expr = text
-        for prefix in ["calculate ", "compute ", "what is "]:
+        for prefix in ["calculate ", "compute ", "what is ", "what's "]:
             if expr.lower().startswith(prefix):
                 expr = expr[len(prefix):]
                 break
+        expr = re.sub(r"\bthe square root of\b", "square root of", expr, flags=re.IGNORECASE)
+        expr = re.sub(r"\bsqrt of\b", "square root of", expr, flags=re.IGNORECASE)
         expr = re.sub(r"\bplus\b", "+", expr, flags=re.IGNORECASE)
         expr = re.sub(r"\b(minus|less)\b", "-", expr, flags=re.IGNORECASE)
         expr = re.sub(r"\b(times|multiplied by)\b", "*", expr, flags=re.IGNORECASE)
         expr = re.sub(r"\b(divided by|over)\b", "/", expr, flags=re.IGNORECASE)
         return {"tool": "calculate", "args": {"value": expr.strip().rstrip("?.!,")}}
 
-    reminder_match = re.match(r"^(?:set|create) a reminder\s+(?:to\s+)?(.+)$", text.strip(), re.IGNORECASE)
+    reminder_match = re.match(
+        r"^(?:(?:set|create) a reminder|remind me)\s+(?:to\s+)?(.+)$",
+        text.strip(),
+        re.IGNORECASE,
+    )
     if reminder_match:
         reminder_text = reminder_match.group(1).strip()
         due_match = re.match(r"^(.+?)\s+at\s+(.+)$", reminder_text, re.IGNORECASE)
         if due_match:
             reminder_text, due = due_match.groups()
         else:
+            due_match = re.search(
+                r"\s+(tomorrow|today|tonight|next\s+(?:week|month|monday|tuesday|"
+                r"wednesday|thursday|friday|saturday|sunday)|in\s+\d+\s+"
+                r"(?:minutes?|hours?|days?))$",
+                reminder_text,
+                re.IGNORECASE,
+            )
             for_prefix = re.match(r"^for\s+(.+)$", reminder_text, re.IGNORECASE)
-            if for_prefix:
+            if due_match:
+                due = due_match.group(1)
+                reminder_text = reminder_text[:due_match.start()].strip()
+            elif for_prefix:
                 reminder_text, due = "Reminder", for_prefix.group(1)
             else:
                 due = "unspecified time"

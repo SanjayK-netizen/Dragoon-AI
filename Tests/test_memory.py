@@ -13,7 +13,7 @@ class MemoryTests(unittest.TestCase):
         self.temp_dir = tempfile.mkdtemp(prefix="dragoon_memory_")
         self.original_data_dir = os.environ.get("DRAGOON_DATA_DIR")
         os.environ["DRAGOON_DATA_DIR"] = self.temp_dir
-        import core.memory as memory
+        import Core.memory as memory
         reload(memory)
         self.memory = memory
 

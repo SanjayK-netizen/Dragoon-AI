@@ -71,11 +71,11 @@ except ImportError:
             return ""
 
 try:
-    from core.intent import classify_intent, generate_direct_response
+    from Core.intent import classify_intent, generate_direct_response
 except ImportError:
     def classify_intent(text):
         logging.getLogger("dragoon").warning(
-            "core.intent not implemented yet (Phase 1) — stub classifies everything as conversation"
+            "Core.intent not implemented yet (Phase 1) — stub classifies everything as conversation"
         )
         return {"intent": "conversation", "raw_text": text, "timestamp": _now_iso()}
 
@@ -83,11 +83,11 @@ except ImportError:
         return f"(stub — Phase 1 not implemented) You said: {text}"
 
 try:
-    from core.candidates import generate_and_score
+    from Core.candidates import generate_and_score
 except ImportError:
     def generate_and_score(text):
         logging.getLogger("dragoon").warning(
-            "core.candidates not implemented yet (Phase 2) — stub auto-executes raw text unchanged"
+            "Core.candidates not implemented yet (Phase 2) — stub auto-executes raw text unchanged"
         )
         return {
             "candidates": [{"text": text, "embedding_score": 0.0, "keyword_score": 0.0, "combined_score": 1.0}],
@@ -96,11 +96,11 @@ except ImportError:
         }
 
 try:
-    from core.memory import get_context, update_context, record_command
+    from Core.memory import get_context, update_context, record_command
 except ImportError:
     def get_context(n=5):
         logging.getLogger("dragoon").warning(
-            "core.memory not implemented yet (Phase 3) — stub returns empty context"
+            "Core.memory not implemented yet (Phase 3) — stub returns empty context"
         )
         return {}
 
@@ -111,11 +111,11 @@ except ImportError:
         pass
 
 try:
-    from core.agent_loop import run_agent_loop
+    from Core.agent_loop import run_agent_loop
 except ImportError:
     def run_agent_loop(text):
         logging.getLogger("dragoon").warning(
-            "core.agent_loop not implemented yet (Phase 4) — stub echoes intended action, executes nothing"
+            "Core.agent_loop not implemented yet (Phase 4) — stub echoes intended action, executes nothing"
         )
         return f"(stub — Phase 4 not implemented) Would execute: {text}"
 

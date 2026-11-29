@@ -110,7 +110,11 @@ COMMAND_HINTS = (
 )
 
 ARITHMETIC_RE = re.compile(
-    r"(?:\b(?:what is|calculate|compute)\b.*)?\d\s*(?:[+\-*/%]|plus|minus|times|divided by)\s*\d",
+    r"(?:\b(?:what is|what's|calculate|compute)\b.*)?"
+    r"(?:\b(?:square root|sqrt)\s+of\s+\d+(?:\.\d+)?|"
+    r"\d+(?:\.\d+)?\s*%\s*of\s*\d+(?:\.\d+)?|"
+    r"\d+(?:\.\d+)?\s*(?:[+\-*/%]|plus|minus|times|divided by)\s*"
+    r"\d+(?:\.\d+)?)",
     re.IGNORECASE,
 )
 

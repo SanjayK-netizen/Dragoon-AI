@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from core.agent_loop import AgentState, VALID_STATES, run_agent_loop
+from Core.agent_loop import AgentState, VALID_STATES, run_agent_loop
 from Tools.register import REGISTRY
 
 
@@ -68,7 +68,7 @@ class AgentLoopTests(unittest.TestCase):
             calls["count"] += 1
             return "result"
 
-        with patch("core.agent_loop._verify_tool_result", side_effect=[False, True]):
+        with patch("Core.agent_loop._verify_tool_result", side_effect=[False, True]):
             result = run_agent_loop(
                 'Use {"tool": "tool", "args": {}}',
                 tool_registry={"tool": tool},

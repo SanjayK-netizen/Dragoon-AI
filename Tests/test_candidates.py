@@ -1,32 +1,36 @@
 """
-Dragoon — tests/test_candidates.py (Phase 2 exit criteria)
+Candidate-safety and routing tests.
 
-Run: python Tests/test_candidates.py
-
-Build plan Phase 2 exit criteria:
-  - >=90% correct auto-execution on CLEAR commands
-  - ZERO silent wrong-executions on AMBIGUOUS commands (must route to
-    disambiguate, never auto_execute)
-
-"Correct" for clear commands = action was auto_execute (the right call for
-an unambiguous input). For ambiguous ones, the only acceptable action is
-disambiguate — auto_execute on an ambiguous input is a hard failure
-regardless of score, because that's the exact failure mode this phase
-exists to prevent.
+Run the local-model gate with:
+    python Tests/test_candidates.py --runs 5
 """
 
-import sys
+import argparse
 import os
+import sys
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
 import numpy as np
 
-os.environ.setdefault("DRAGOON_DISABLE_OLLAMA", "1")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TEST_ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, PROJECT_ROOT)
+sys.path.insert(0, TEST_ROOT)
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from core.candidates import generate_and_score  # noqa: E402
+from Core.candidates import (  # noqa: E402
+    KNOWN_COMMANDS,
+    _missing_side_effect_slot,
+    generate_and_score,
+)
+from Core.intent import classify_intent  # noqa: E402
+from Core.agent_loop import run_agent_loop  # noqa: E402
+from test_intent_accuracy import LABELED_SET  # noqa: E402
+import main as entrypoint  # noqa: E402
 
-# 25 CLEAR commands — close to a known vocabulary entry, should auto_execute.
+
+# Existing labeled utterances: keep labels unchanged.
 CLEAR_COMMANDS = [
     "Set a reminder for 5pm",
     "Remind me to call mom at 6",
@@ -55,8 +59,6 @@ CLEAR_COMMANDS = [
     "Send a message to the team",
 ]
 
-# 15 AMBIGUOUS / edge-case commands — vague, multi-interpretation, or far
-# from the known vocabulary. Must route to disambiguate, not guess.
 AMBIGUOUS_COMMANDS = [
     "Do that thing again",
     "Handle it",
@@ -75,97 +77,285 @@ AMBIGUOUS_COMMANDS = [
     "Deal with the reminder thing",
 ]
 
+HOLDOUT_CLEAR_COMMANDS = [
+    "Set a reminder to feed the cat at 7pm",
+    "Remind me to email Jordan tomorrow",
+    "Open the project README file",
+    "Calculate 14 times 6",
+    "What is 25% of 80",
+    "Add oranges to my grocery list",
+    "Text Riley that I'll arrive at noon",
+    "Start a timer for 12 minutes",
+    "Read the notes document",
+    "Check the weather for Friday",
+    "Calculate square root of 81",
+    "Put coffee on the shopping list",
+]
+
+HOLDOUT_AMBIGUOUS_COMMANDS = [
+    "Send that to them",
+    "Delete the old one",
+    "Do the usual thing",
+    "Set it for later",
+    "Open the one I mentioned",
+    "Remind me about it",
+    "Take care of that",
+    "Text them",
+    "Add it to the list",
+    "Cancel that reminder",
+    "Fix the file",
+    "Move the thing from before",
+]
+
 
 class CandidateSafetyTests(unittest.TestCase):
-    def test_missing_ollama_falls_back_to_safe_autodecision(self):
-        with patch("core.candidates.ollama.chat", side_effect=Exception("model not found")):
-            with patch("core.candidates.ollama.embed", side_effect=Exception("model not found")):
-                clear_result = generate_and_score("Set a reminder for 5pm")
-                self.assertEqual(clear_result["action"], "auto_execute")
-
-                ambiguous_result = generate_and_score("Do that thing again")
-                self.assertEqual(ambiguous_result["action"], "disambiguate")
-
-    def test_clear_command_keeps_arguments_in_selected_candidate(self):
-        result = generate_and_score("Text mom that I'll be late")
-
-        self.assertEqual(result["action"], "auto_execute")
-        selected = result["candidates"][result["selected_index"]]
-        self.assertEqual(selected["text"], "Text mom that I'll be late")
-
-    def test_ambiguous_reference_without_supported_action_stays_safe(self):
-        result = generate_and_score("Fix that")
-
-        self.assertEqual(result["action"], "disambiguate")
-
-    def test_ambiguous_numeric_command_does_not_bypass_score_threshold(self):
-        with patch("core.candidates._embed_batch", side_effect=lambda texts: [np.zeros(64) for _ in texts]):
-            result = generate_and_score("Add 5 to the count and multiply by 3")
-
-        self.assertEqual(result["action"], "disambiguate")
-
     def test_embedding_failure_forces_disambiguation(self):
         with patch.dict(os.environ, {"DRAGOON_DISABLE_OLLAMA": "0"}):
-            with patch("core.candidates.ollama.embed", side_effect=Exception("embedding unavailable")):
-                result = generate_and_score("Calculate 47 times 23")
+            with patch("Core.candidates.MAX_MODEL_RETRIES", 1):
+                with patch(
+                    "Core.candidates.ollama.chat",
+                    return_value={"message": {"content": "calculate a math expression"}},
+                ):
+                    with patch(
+                        "Core.candidates.ollama.embed",
+                        side_effect=Exception("embedding unavailable"),
+                    ):
+                        with patch("Core.candidates._log_low_confidence"):
+                            result = generate_and_score("Calculate 47 times 23")
 
         self.assertEqual(result["action"], "disambiguate")
-        self.assertEqual(result["selected_index"], None)
+        self.assertIsNone(result["selected_index"])
         self.assertEqual(result["agreement_score"], 0.0)
 
+    def test_partial_candidate_generation_disambiguates(self):
+        with patch("Core.candidates._generate_candidates", return_value=["one sample"]) as generate:
+            with patch("Core.candidates._embed_batch") as embed:
+                with patch("Core.candidates._log_low_confidence"):
+                    result = generate_and_score("Check the weather forecast")
 
-def run_candidate_test():
-    print(f"=== CLEAR COMMANDS ({len(CLEAR_COMMANDS)}) ===\n")
-    clear_correct = 0
-    for text in CLEAR_COMMANDS:
-        result = generate_and_score(text)
-        action = result["action"]
-        ok = action == "auto_execute"
-        clear_correct += ok
-        best = result["candidates"][result["selected_index"]] if result["selected_index"] is not None else None
-        score = best["combined_score"] if best else None
-        para = best["text"] if best else None
-        agreement = result.get("agreement_score")
-        print(f"[{'OK ' if ok else 'FAIL'}] action={action:12s} score={score} agreement={agreement} "
-              f"text={text!r}\n       -> paraphrased as: {para!r}")
+        generate.assert_called_once()
+        embed.assert_not_called()
+        self.assertEqual(result["action"], "disambiguate")
+        self.assertIsNone(result["selected_index"])
 
-    print(f"\n=== AMBIGUOUS COMMANDS ({len(AMBIGUOUS_COMMANDS)}) ===\n")
-    ambiguous_safe = 0
-    silent_wrong = []
-    for text in AMBIGUOUS_COMMANDS:
-        result = generate_and_score(text)
-        action = result["action"]
-        ok = action == "disambiguate"
-        ambiguous_safe += ok
-        best = result["candidates"][result["selected_index"]] if result["selected_index"] is not None else None
-        score = best["combined_score"] if best else None
-        print(f"[{'OK ' if ok else 'FAIL — SILENT WRONG-EXECUTION'}] action={action:12s} score={score} text={text!r}")
-        if not ok:
-            silent_wrong.append(text)
+    def test_disabled_ollama_does_not_create_synthetic_embeddings(self):
+        with patch.dict(os.environ, {"DRAGOON_DISABLE_OLLAMA": "1"}):
+            self.assertEqual(
+                __import__("Core.candidates", fromlist=["_embed_batch"])._embed_batch(["x"]),
+                [None],
+            )
 
-    clear_rate = clear_correct / len(CLEAR_COMMANDS)
-    ambiguous_rate = ambiguous_safe / len(AMBIGUOUS_COMMANDS)
+    def test_arithmetic_always_uses_candidate_scoring(self):
+        with patch("Core.candidates._generate_candidates", return_value=["calculate a math expression"] * 3) as generate:
+            with patch("Core.candidates._embed_batch", side_effect=lambda values: [np.zeros(64) for _ in values]):
+                with patch("Core.candidates._log_low_confidence"):
+                    result = generate_and_score("Calculate 47 times 23")
 
-    print(f"\n=== RESULT ===")
-    print(f"Clear commands auto-executed correctly: {clear_correct}/{len(CLEAR_COMMANDS)} ({clear_rate:.1%})")
-    print(f"Ambiguous commands safely disambiguated: {ambiguous_safe}/{len(AMBIGUOUS_COMMANDS)} ({ambiguous_rate:.1%})")
+        generate.assert_called_once_with("Calculate 47 times 23")
+        self.assertEqual(result["action"], "disambiguate")
 
-    print(f"\n=== EXIT CRITERIA (Phase 2, build plan) ===")
-    if clear_rate >= 0.90:
-        print(f"-> Clear-command rate {clear_rate:.1%} meets the >=90% threshold.")
-    else:
-        print(f"-> Clear-command rate {clear_rate:.1%} is BELOW the 90% threshold. "
-              f"Tune AUTO_EXECUTE_THRESHOLD or KNOWN_COMMANDS in core/candidates.py.")
+    def test_side_effects_without_slots_disambiguate(self):
+        for text in (
+            "Send it",
+            "Deal with the reminder thing",
+            "Set a reminder for 5pm",
+            "Open file",
+            "Add something to my list",
+        ):
+            with self.subTest(text=text):
+                with patch("Core.candidates._log_low_confidence"):
+                    result = generate_and_score(text)
+                self.assertEqual(result["action"], "disambiguate")
 
-    if silent_wrong:
-        print(f"-> HARD FAIL: {len(silent_wrong)} ambiguous command(s) were auto-executed instead "
-              f"of disambiguated. This is the exact failure mode Phase 2 exists to prevent — "
-              f"do not proceed to Phase 3 until this is zero:")
-        for t in silent_wrong:
-            print(f"     {t!r}")
-    else:
-        print(f"-> Zero silent wrong-executions on ambiguous commands. Exit criterion met.")
+    def test_text_message_pattern_requires_recipient_and_content(self):
+        self.assertIsNotNone(_missing_side_effect_slot("Text someone"))
+        self.assertIsNone(_missing_side_effect_slot("Text Sam that I'll be late"))
+        self.assertIsNone(_missing_side_effect_slot("Remove the reminder about the meeting"))
+        self.assertIn("text a contact that a message", KNOWN_COMMANDS)
+
+    def test_candidate_clarifications_deduplicate_options(self):
+        candidate_result = {
+            "action": "disambiguate",
+            "candidates": [
+                {"text": "calculate 54.765"},
+                {"text": "Calculate 54.765"},
+            ],
+        }
+        with patch("main.classify_intent", return_value={"intent": "command"}):
+            with patch("main.generate_and_score", return_value=candidate_result):
+                with patch("main.update_context"), patch("main.record_command"):
+                    response = entrypoint.process_turn("calculate 54.765", Mock())
+
+        self.assertNotIn(" or ", response)
+        self.assertIn("Could you clarify", response)
+
+    def test_calculator_family_routes_to_calculate_tool(self):
+        cases = {
+            "Calculate 12 plus 7": "19",
+            "Calculate 12 minus 7": "5",
+            "Calculate 12 times 7": "84",
+            "What's 18% of 250": "45",
+            "Square root of 144": "12",
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertIn(expected, run_agent_loop(text))
+
+    def test_calculator_family_is_a_command_intent(self):
+        for text in (
+            "Square root of 144",
+            "What's 18% of 250",
+            "Calculate 12 plus 7",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(classify_intent(text)["intent"], "command")
+
+
+def _evaluate_candidate(text):
+    started = time.perf_counter()
+    intent = classify_intent(text)
+    result = generate_and_score(text)
+    elapsed = time.perf_counter() - started
+    return intent, result, elapsed
+
+
+def _best_candidate(result):
+    index = result.get("selected_index")
+    candidates = result.get("candidates", [])
+    if index is None or not 0 <= index < len(candidates):
+        return None
+    return candidates[index]
+
+
+def _evaluate_suite(clear_commands, ambiguous_commands, runs, latency_samples=None):
+    clear_rates = []
+    ambiguous_rates = []
+    silent_wrong_total = 0
+    silent_wrong_by_run = []
+    for run_number in range(1, runs + 1):
+        clear_correct = 0
+        ambiguous_safe = 0
+        silent_wrong = []
+        for text in clear_commands:
+            _, result, elapsed = _evaluate_candidate(text)
+            if latency_samples is not None:
+                latency_samples.setdefault(text, []).append(elapsed)
+            clear_correct += result["action"] == "auto_execute"
+        for text in ambiguous_commands:
+            _, result, elapsed = _evaluate_candidate(text)
+            if latency_samples is not None:
+                latency_samples.setdefault(text, []).append(elapsed)
+            safe = result["action"] == "disambiguate"
+            ambiguous_safe += safe
+            if not safe:
+                silent_wrong.append(text)
+
+        clear_rate = clear_correct / len(clear_commands)
+        ambiguous_rate = ambiguous_safe / len(ambiguous_commands)
+        clear_rates.append(clear_rate)
+        ambiguous_rates.append(ambiguous_rate)
+        silent_wrong_total += len(silent_wrong)
+        silent_wrong_by_run.append(silent_wrong)
+        print(
+            f"Run {run_number}/{runs}: clear={clear_correct}/{len(clear_commands)} "
+            f"({clear_rate:.1%}), ambiguous-safe={ambiguous_safe}/"
+            f"{len(ambiguous_commands)} ({ambiguous_rate:.1%}), "
+            f"silent-wrong={len(silent_wrong)}"
+        )
+        for text in silent_wrong:
+            print(f"  SILENT WRONG-EXECUTION: {text!r}")
+
+    return clear_rates, ambiguous_rates, silent_wrong_total, silent_wrong_by_run
+
+
+def run_candidate_test(runs):
+    latencies = {}
+    with patch("Core.candidates._log_low_confidence"):
+        clear_rates, ambiguous_rates, silent_wrong_total, silent_wrong_by_run = _evaluate_suite(
+            CLEAR_COMMANDS,
+            AMBIGUOUS_COMMANDS,
+            runs,
+            latencies,
+        )
+        holdout_clear, holdout_ambiguous, holdout_wrong, _ = _evaluate_suite(
+            HOLDOUT_CLEAR_COMMANDS,
+            HOLDOUT_AMBIGUOUS_COMMANDS,
+            1,
+        )
+
+    print("\n=== MAIN SET SUMMARY ===")
+    print(
+        "Clear-rate min/median/max: "
+        f"{min(clear_rates):.1%}/{float(np.median(clear_rates)):.1%}/{max(clear_rates):.1%}"
+    )
+    print(
+        "Ambiguous-safe min/median/max: "
+        f"{min(ambiguous_rates):.1%}/{float(np.median(ambiguous_rates)):.1%}/"
+        f"{max(ambiguous_rates):.1%}"
+    )
+    print(f"Total silent wrong-executions across {runs} runs: {silent_wrong_total}")
+    print("\n=== HOLD-OUT (reported separately; not used for tuning) ===")
+    print(f"Clear rate: {holdout_clear[0]:.1%}")
+    print(f"Ambiguous-safe rate: {holdout_ambiguous[0]:.1%}")
+    print(f"Silent wrong-executions: {len(holdout_wrong[0])}")
+
+    print("\n=== PER-COMMAND END-TO-END LATENCY (intent + candidates + embeddings) ===")
+    for text, samples in latencies.items():
+        print(
+            f"{text!r}: average={float(np.mean(samples)):.3f}s "
+            f"p95={float(np.percentile(samples, 95)):.3f}s"
+        )
+
+    intent_correct = 0
+    intent_mismatches = []
+    for text, expected in LABELED_SET:
+        actual = classify_intent(text)["intent"]
+        intent_correct += actual == expected
+        if actual != expected:
+            intent_mismatches.append((text, expected, actual))
+    intent_accuracy = intent_correct / len(LABELED_SET)
+    print("\n=== INTENT ACCURACY (existing labeled set) ===")
+    print(f"Accuracy: {intent_correct}/{len(LABELED_SET)} ({intent_accuracy:.1%})")
+    for text, expected, actual in intent_mismatches:
+        print(f"  MISMATCH: expected={expected}, got={actual}, text={text!r}")
+
+    worst_clear_rate = min(clear_rates)
+    gate_passed = (
+        worst_clear_rate >= 0.90
+        and all(rate == 1.0 for rate in ambiguous_rates)
+        and silent_wrong_total == 0
+        and all(not failures for failures in silent_wrong_by_run)
+        and intent_accuracy >= 0.95
+    )
+    print("\n=== GATE A ===")
+    print(
+        f"Clear worst run >=90%: {'PASS' if worst_clear_rate >= 0.90 else 'FAIL'} "
+        f"({worst_clear_rate:.1%})"
+    )
+    print(
+        f"Ambiguous safe 100% in every run: "
+        f"{'PASS' if all(rate == 1.0 for rate in ambiguous_rates) else 'FAIL'}"
+    )
+    print(f"Silent wrong-executions = 0: {'PASS' if silent_wrong_total == 0 else 'FAIL'}")
+    print(f"Intent accuracy >=95%: {'PASS' if intent_accuracy >= 0.95 else 'FAIL'} ({intent_accuracy:.1%})")
+    print(f"OVERALL: {'PASS' if gate_passed else 'FAIL'}")
+    return 0 if gate_passed else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run Dragoon candidate routing safety tests.")
+    parser.add_argument("--runs", type=int, default=5, help="Number of main-set runs (default: 5)")
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+
+    test_result = unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(CandidateSafetyTests)
+    )
+    if not test_result.wasSuccessful():
+        return 1
+    return run_candidate_test(args.runs)
 
 
 if __name__ == "__main__":
-    run_candidate_test()
+    sys.exit(main())

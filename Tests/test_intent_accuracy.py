@@ -17,8 +17,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from core.intent import classify_intent  # noqa: E402
-from core.intent import generate_direct_response  # noqa: E402
+from Core.intent import classify_intent  # noqa: E402
+from Core.intent import generate_direct_response  # noqa: E402
 
 # (text, expected_intent) — expand this to 60-100 total before trusting the
 # accuracy number. Include deliberately ambiguous ones, per the build plan.
@@ -98,7 +98,7 @@ class IntentResponseTests(unittest.TestCase):
             captured["prompt"] = kwargs["messages"][0]["content"]
             return {"message": {"content": "ok"}}
 
-        with patch("core.intent.ollama.chat", side_effect=fake_chat):
+        with patch("Core.intent.ollama.chat", side_effect=fake_chat):
             response = generate_direct_response("What do you remember?", context)
 
         self.assertEqual(response, "ok")

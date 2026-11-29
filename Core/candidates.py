@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 import numpy as np
 import ollama
 
-from core.hardening import should_block_command
+from Core.hardening import should_block_command
 
 MODEL_NAME = "qwen3.5:2b"
 EMBED_MODEL_NAME = "qwen3-embedding:0.6b"
@@ -76,7 +76,17 @@ KNOWN_COMMANDS += [
     "what's X% of Y", "what is X percent of Y", "what's 18% of 250",
     "calculate square root", "square root of", "sqrt of",
     "multiply numbers", "multiply two numbers", "calculate product",
+    "calculate X plus Y", "calculate X minus Y", "calculate X times Y",
+    "calculate X divided by Y",
+    "text a contact that a message", "message a contact that a message",
 ]
+
+VAGUE_REFERENCE_RE = re.compile(
+    r"\b(?:it|this|that|those|these|thing|things|again|usual|stuff|something|"
+    r"anything|the same|my last|"
+    r"the last|previous)\b",
+    re.IGNORECASE,
+)
 
 
 def _now_iso():
@@ -196,6 +206,8 @@ def _generate_candidates(text):
             break
         for attempt in range(1, MAX_MODEL_RETRIES + 1):
             try:
+                # Distinct fixed seeds preserve a bounded self-consistency
+                # check without returning to high-temperature sampling.
                 response = ollama.chat(
                     model=MODEL_NAME,
                     messages=[{"role": "user", "content": prompt}],
@@ -227,7 +239,7 @@ def _generate_candidates(text):
                     break
                 time.sleep(_retry_delay(attempt))
 
-    return candidates
+    return candidates if len(candidates) == N_CANDIDATES else []
 
 
 def _pairwise_agreement(vectors):
@@ -238,7 +250,7 @@ def _pairwise_agreement(vectors):
     when one sample individually scores well against the known vocabulary."""
     valid = [v for v in vectors if v is not None]
     if len(valid) < 2:
-        return 1.0  # nothing to disagree with
+        return 0.0
     sims = [
         _cosine_similarity(valid[i], valid[j])
         for i in range(len(valid)) for j in range(i + 1, len(valid))
@@ -257,6 +269,8 @@ def _log_low_confidence(text, result):
 
 def _is_clear_math_command(text: str) -> bool:
     """Recognize arithmetic with explicit operands before paraphrase scoring."""
+    if re.search(r"\b(?:square root|sqrt)\s+of\s+\d+(?:\.\d+)?", text, re.IGNORECASE):
+        return True
     number_count = len(re.findall(r"\d+(?:\.\d+)?", text))
     math_cue = re.search(
         r"\b(calculate|compute|add|sum|plus|subtract|minus|multiply|times|divide|over)\b|[+\-*/%]",
@@ -267,12 +281,123 @@ def _is_clear_math_command(text: str) -> bool:
 
 def _is_incomplete_math_command(text: str) -> bool:
     """Recognize a math cue that has only one numeric operand."""
+    if re.search(r"\b(?:square root|sqrt)\b", text, re.IGNORECASE):
+        return False
     number_count = len(re.findall(r"\d+(?:\.\d+)?", text))
     math_cue = re.search(
         r"\b(calculate|compute|add|sum|plus|subtract|minus|multiply|times|divide|over)\b",
         text.lower(),
     )
     return number_count == 1 and math_cue is not None
+
+
+def _missing_side_effect_slot(text: str) -> str | None:
+    """Return a clarification when a side-effect request lacks concrete slots."""
+    value = text.strip()
+    lower = value.lower()
+    message_match = re.search(
+        r"\b(?:send\s+(?:a\s+)?message\s+to\s+(?P<sent_recipient>.+?)|"
+        r"(?:text|message)\s+(?P<recipient>.+?))"
+        r"\s+that\s+(?P<content>.+)$",
+        value,
+        re.IGNORECASE,
+    )
+    vague_text = (
+        message_match.group("recipient") or message_match.group("sent_recipient")
+        if message_match else value
+    )
+    if VAGUE_REFERENCE_RE.search(vague_text):
+        return "What specifically are you referring to?"
+
+    if re.search(r"\bremind me\b|\b(?:set|create|schedule)\s+(?:a\s+)?reminder\b", lower):
+        has_time = bool(re.search(
+            r"\b(?:at|by|in|for)\s+(?:\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?|"
+            r"\d+\s+(?:seconds?|minutes?|hours?|days?)\b)|"
+            r"\b(?:today|tonight|tomorrow|next\s+(?:week|month|monday|tuesday|"
+            r"wednesday|thursday|friday|saturday|sunday))\b",
+            lower,
+        ))
+        if not has_time:
+            return "When should I set the reminder?"
+
+        task_match = re.search(
+            r"\bremind me to\s+(.+)$|\b(?:set|create)\s+(?:a\s+)?reminder\s+to\s+(.+)$",
+            value,
+            re.IGNORECASE,
+        )
+        task = next((part for part in task_match.groups() if part), "") if task_match else ""
+        if not task:
+            return "What should I remind you about?"
+        task = re.split(
+            r"\b(?:at|by|in|for)\s+(?:\d|one\b|two\b|three\b|four\b|five\b)|"
+            r"\b(?:today|tonight|tomorrow|next\s+)",
+            task,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0].strip(" .,!?")
+        if not task or task.lower() in {"something", "me"}:
+            return "What should I remind you about?"
+
+    if re.search(r"\b(?:text|message|send\s+(?:a\s+)?message)\b", lower):
+        if message_match:
+            recipient = (
+                message_match.group("recipient")
+                or message_match.group("sent_recipient")
+            ).strip()
+            content = message_match.group("content").strip()
+            if not recipient:
+                return "Who should I send the message to?"
+            if not content:
+                return "What should the message say?"
+        else:
+            recipient_match = re.search(r"\bto\s+(.+)$", value, re.IGNORECASE)
+            if not recipient_match:
+                return "Who should I send the message to?"
+            return f"What should I say to {recipient_match.group(1).strip()}?"
+
+    if re.search(r"\b(?:start|set)\s+(?:a\s+)?timer\b|\bcountdown\b", lower):
+        if not re.search(
+            r"\b\d+\s*(?:seconds?|minutes?|hours?)\b|"
+            r"\b(?:one|two|three|four|five|ten|fifteen|twenty|thirty)\s+"
+            r"(?:seconds?|minutes?|hours?)\b",
+            lower,
+        ):
+            return "How long should the timer be?"
+
+    if re.search(r"\b(?:delete|remove|open|read)\b", lower):
+        if re.search(r"\b(?:delete|remove)\b", lower):
+            target_match = re.search(r"\b(?:delete|remove)\s+(.+)$", value, re.IGNORECASE)
+            if not target_match or not target_match.group(1).strip(" .!?"):
+                return "What exactly should I delete or remove?"
+            if target_match.group(1).strip(" .!?").lower() in {
+                "a reminder", "the reminder", "my reminder", "a file", "the file",
+                "the item", "an item",
+            }:
+                return "Which specific item should I delete or remove?"
+        if re.search(r"\b(?:open|read)\b", lower):
+            file_match = re.search(
+                r"\b(?:open|read)\s+(?:(?:the|my|a|an)\s+)?(?:file|document|spreadsheet)\b"
+                r"(?:\s+(?:called|named))?\s*(.*)$",
+                value,
+                re.IGNORECASE,
+            )
+            if file_match and not file_match.group(1).strip(" .!?"):
+                return "Which file should I open?"
+
+            if re.fullmatch(r"\s*(?:open|read)\s+(?:a|an|the)?\s*(?:file|document|spreadsheet)\s*[.!?]*", value, re.IGNORECASE):
+                return "Which file should I open?"
+
+    list_match = re.search(
+        r"\b(?:add|put)\s+(.+?)\s+(?:to|on)\s+(?:(?:my|the)\s+)?(?:[\w']+\s+)?list\b",
+        value,
+        re.IGNORECASE,
+    )
+    if re.search(r"\b(?:add|put)\b.*\blist\b", lower) and (
+        not list_match or not list_match.group(1).strip(" .!?")
+    ):
+        return "What item should I add to the list?"
+
+    return None
 
 
 def generate_and_score(text: str) -> dict:
@@ -285,7 +410,6 @@ def generate_and_score(text: str) -> dict:
     # "that", "again", "usual") are treated as ambiguous and forced to
     # disambiguate to avoid silent wrong-executions. This is a defensive rule
     # for Phase 2 where ambiguous inputs must never be auto-executed.
-    vague_tokens = {"thing", "things", "those", "again", "usual", "usuals", "stuff"}
     if not isinstance(text, str) or not text.strip():
         logger.warning("generate_and_score: empty or invalid input received")
         return {"candidates": [], "selected_index": None, "action": "disambiguate"}
@@ -295,6 +419,17 @@ def generate_and_score(text: str) -> dict:
     if blocked:
         logger.warning("generate_and_score: blocked unsafe input %r (%s)", text, reason)
         return {"candidates": [], "selected_index": None, "action": "disambiguate"}
+    slot_clarification = _missing_side_effect_slot(text)
+    if slot_clarification:
+        result = {
+            "candidates": [{"text": text.strip(), "embedding_score": 0.0, "keyword_score": 0.0, "combined_score": 0.0}],
+            "selected_index": None,
+            "action": "disambiguate",
+            "agreement_score": 0.0,
+            "clarification": slot_clarification,
+        }
+        _log_low_confidence(text, result)
+        return result
     if _is_incomplete_math_command(text):
         operand = re.search(r"\d+(?:\.\d+)?", text).group(0)
         result = {
@@ -314,19 +449,19 @@ def generate_and_score(text: str) -> dict:
         _log_low_confidence(text, result)
         return result
     raw_candidates = _generate_candidates(text)
-    if any(tok in lower.split() for tok in vague_tokens):
-        result = {
-            "candidates": [],
-            "selected_index": None,
-            "action": "disambiguate",
-            "agreement_score": 0.0,
-        }
-        # still log low confidence and return; keep behavior conservative
-        _log_low_confidence(text, result)
-        return result
 
     if not raw_candidates:
         logger.error(f"generate_and_score: no candidates produced for text={text!r}")
+        result = {"candidates": [], "selected_index": None, "action": "disambiguate"}
+        _log_low_confidence(text, result)
+        return result
+    if len(raw_candidates) != N_CANDIDATES:
+        logger.error(
+            "generate_and_score: expected %s candidates, got %s for text=%r",
+            N_CANDIDATES,
+            len(raw_candidates),
+            text,
+        )
         result = {"candidates": [], "selected_index": None, "action": "disambiguate"}
         _log_low_confidence(text, result)
         return result
@@ -387,6 +522,10 @@ def generate_and_score(text: str) -> dict:
         best_score >= AUTO_EXECUTE_THRESHOLD
         and agreement >= AGREEMENT_THRESHOLD
     ) else "disambiguate"
+    if action == "auto_execute":
+        # Execute the user's original phrasing so names, times, paths, and
+        # message content are not lost when the model emits a short paraphrase.
+        scored[best_index]["text"] = text.strip()
     result = {
         "candidates": scored,
         "selected_index": best_index,
