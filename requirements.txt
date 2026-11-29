@@ -1,8 +1,11 @@
 SpeechRecognition>=3.10.0
-PyAudio>=0.2.14
+PyAudio>=0.2.14; python_version < "3.14"
 ollama>=0.4.0
 pyttsx3>=2.90
 pywin32>=302
+ollama_models={ qwen3.5:2b,
+                  qwen3-embedding:0.6b}         
+                       
 
 
 

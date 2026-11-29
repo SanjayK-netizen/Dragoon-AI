@@ -26,7 +26,6 @@ from datetime import datetime, timezone
 
 import numpy as np
 import ollama
-import hashlib
 
 from core.hardening import should_block_command
 
@@ -39,7 +38,8 @@ logger = logging.getLogger("dragoon")
 
 # --- Config (TRD Section 4 — single source of truth, keep values here only) ---
 N_CANDIDATES = 3
-TEMPERATURE = 0.8          # within the build plan's 0.7-0.9 range
+TEMPERATURE = 0.1
+MODEL_SEED = 42
 AUTO_EXECUTE_THRESHOLD = 0.75
 AGREEMENT_THRESHOLD = 0.80  # [needs empirical tuning] starting value, not yet validated at scale
 EMBED_WEIGHT = 0.6
@@ -114,11 +114,11 @@ def _embed_batch(texts):
     if not texts:
         return []
 
-    # Allow tests or offline runs to disable Ollama via env var and use a
-    # deterministic, local embedding fallback. This avoids network timeouts
-    # when Ollama isn't available in development environments or CI.
+    # Disabled Ollama means no trustworthy embedding is available, so callers
+    # must disambiguate rather than score with a synthetic substitute.
     if os.environ.get("DRAGOON_DISABLE_OLLAMA", "0") == "1":
-        return [_deterministic_embed(t) for t in texts]
+        logger.warning("_embed_batch: Ollama disabled; refusing synthetic embeddings")
+        return [None] * len(texts)
 
     for attempt in range(1, MAX_MODEL_RETRIES + 1):
         try:
@@ -135,20 +135,6 @@ def _embed_batch(texts):
                 logger.exception("_embed_batch: embedding call failed after retries for %s texts", len(texts))
                 return [None] * len(texts)
             time.sleep(_retry_delay(attempt))
-
-
-def _deterministic_embed(text, dim=64):
-    """Create a deterministic, fixed-size embedding from `text` for offline
-    testing. Uses SHA-256 digest expanded/padded to `dim` floats in [-1,1]."""
-    if not text:
-        return np.zeros(dim, dtype=float)
-    h = hashlib.sha256(text.encode("utf-8")).digest()
-    # Expand hash to at least dim bytes by repeating
-    expanded = (h * ((dim // len(h)) + 1))[:dim]
-    vals = np.frombuffer(expanded, dtype=np.uint8).astype(float)
-    # Normalize to [-1, 1]
-    vals = (vals / 255.0) * 2.0 - 1.0
-    return vals
 
 
 def _cosine_similarity(a, b):
@@ -182,7 +168,7 @@ def _fallback_candidates_for_text(text):
 
 
 def _generate_candidates(text):
-    """Sample N_CANDIDATES interpretations of a command via temperature sampling."""
+    """Generate low-variance interpretations using fixed, distinct seeds."""
     candidates = []
     prompt = (
         "Rephrase this user command as a SHORT canonical action phrase — 3-6 words, "
@@ -190,7 +176,7 @@ def _generate_candidates(text):
         "\"start a timer\". No preamble, no punctuation beyond the phrase itself.\n"
         f"Command: \"{text}\""
     )
-    for _ in range(N_CANDIDATES):
+    for sample_index in range(N_CANDIDATES):
         # If Ollama is explicitly disabled (tests / offline), use a simple
         # deterministic fallback by selecting the closest known command
         # phrasings by keyword overlap to produce stable candidates.
@@ -214,7 +200,10 @@ def _generate_candidates(text):
                     model=MODEL_NAME,
                     messages=[{"role": "user", "content": prompt}],
                     think=False,
-                    options={"temperature": TEMPERATURE},
+                    options={
+                        "temperature": TEMPERATURE,
+                        "seed": MODEL_SEED + sample_index,
+                    },
                 )
                 payload = _normalize_api_response(response)
                 message = payload.get("message", {})
@@ -238,12 +227,6 @@ def _generate_candidates(text):
                     break
                 time.sleep(_retry_delay(attempt))
 
-    # Fallback only on total generation failure. If Ollama is unavailable,
-    # use a deterministic known-command approximation rather than the raw text,
-    # because the raw text rarely matches the canonical command vocabulary and
-    # can silently poison the confidence score.
-    if not candidates:
-        candidates = _fallback_candidates_for_text(text)
     return candidates
 
 
@@ -292,16 +275,6 @@ def _is_incomplete_math_command(text: str) -> bool:
     return number_count == 1 and math_cue is not None
 
 
-def _is_simple_math_command(text: str) -> bool:
-    """Identify one explicit two-operand calculation without ambiguity."""
-    numbers = re.findall(r"\d+(?:\.\d+)?", text)
-    if len(numbers) != 2:
-        return False
-    if re.search(r"\b(and|then|after|before|multiply by|divided by)\b", text.lower()):
-        return False
-    return _is_clear_math_command(text)
-
-
 def generate_and_score(text: str) -> dict:
     """
     Generate N candidate interpretations of a command, score each against
@@ -340,13 +313,7 @@ def generate_and_score(text: str) -> dict:
         }
         _log_low_confidence(text, result)
         return result
-    # Explicit arithmetic already contains the intent and operands; sampling
-    # paraphrases can hallucinate or alter those operands, so keep it stable.
-    raw_candidates = (
-        [text.strip()] * N_CANDIDATES
-        if _is_clear_math_command(text)
-        else _generate_candidates(text)
-    )
+    raw_candidates = _generate_candidates(text)
     if any(tok in lower.split() for tok in vague_tokens):
         result = {
             "candidates": [],
@@ -368,14 +335,6 @@ def generate_and_score(text: str) -> dict:
     # not N+M separate calls. Matters once Phase 8 profiling starts.
     candidate_vectors = _embed_batch(raw_candidates)
     scoring_candidates = raw_candidates
-    if (
-        os.environ.get("DRAGOON_DISABLE_OLLAMA", "0") == "1"
-        and all(candidate == text.strip() for candidate in raw_candidates)
-    ):
-        # Offline candidates retain the user's arguments for execution, while
-        # their canonical matches provide stable deterministic scoring.
-        scoring_candidates = _fallback_candidates_for_text(text)
-        candidate_vectors = _embed_batch(scoring_candidates)
     known_vectors = _embed_batch(KNOWN_COMMANDS)
 
     if any(vector is None for vector in candidate_vectors + known_vectors):
@@ -428,12 +387,6 @@ def generate_and_score(text: str) -> dict:
         best_score >= AUTO_EXECUTE_THRESHOLD
         and agreement >= AGREEMENT_THRESHOLD
     ) else "disambiguate"
-    if (
-        _is_simple_math_command(text)
-        and all(candidate == text.strip() for candidate in raw_candidates)
-    ):
-        action = "auto_execute"
-
     result = {
         "candidates": scored,
         "selected_index": best_index,

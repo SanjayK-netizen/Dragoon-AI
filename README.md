@@ -3,13 +3,19 @@ Local, offline-first voice assistant (qwen3.5:2b via Ollama) with intent classif
 
 ## Voice input
 
-Install the microphone dependencies:
+Install the project dependencies:
 
 ```powershell
-python -m pip install -r requirements.txt
+uv pip install -r requirements.txt
 ```
 
-Start the assistant in microphone mode:
+PyAudio, which provides microphone capture, is installed automatically on
+Python versions below 3.14. On Python 3.14 it is skipped because building it
+from source on Windows requires PortAudio development headers (`portaudio.h`).
+Use Python 3.13 for microphone mode, or install/configure PortAudio before
+installing PyAudio manually.
+
+Start the assistant in microphone mode (requires PyAudio):
 
 ```powershell
 python Tests/main.py
