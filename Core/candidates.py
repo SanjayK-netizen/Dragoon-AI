@@ -19,12 +19,12 @@ look like confidence.
 
 import json
 import logging
+import math
 import os
 import re
 import time
 from datetime import datetime, timezone
 
-import numpy as np
 import ollama
 
 from Core.hardening import should_block_command
@@ -120,7 +120,7 @@ def _normalize_api_response(payload):
 
 def _embed_batch(texts):
     """Batch-embed a list of strings in a single call. Returns a list of
-    numpy arrays, same length/order as `texts`; None per item on failure."""
+    float vectors, same length/order as `texts`; None per item on failure."""
     if not texts:
         return []
 
@@ -139,7 +139,15 @@ def _embed_batch(texts):
                 embeddings = getattr(response, "embeddings", None)
             if not isinstance(embeddings, list) or len(embeddings) != len(texts):
                 raise ValueError("embedding payload length mismatch")
-            return [np.asarray(v, dtype=float) for v in embeddings]
+            vectors = []
+            for embedding in embeddings:
+                if not isinstance(embedding, (list, tuple)) or not embedding:
+                    raise ValueError("embedding vector must be a non-empty list")
+                vector = [float(value) for value in embedding]
+                if not all(math.isfinite(value) for value in vector):
+                    raise ValueError("embedding vector contains a non-finite value")
+                vectors.append(vector)
+            return vectors
         except Exception as exc:
             if attempt == MAX_MODEL_RETRIES:
                 logger.exception("_embed_batch: embedding call failed after retries for %s texts", len(texts))
@@ -150,10 +158,14 @@ def _embed_batch(texts):
 def _cosine_similarity(a, b):
     if a is None or b is None:
         return 0.0
-    denom = np.linalg.norm(a) * np.linalg.norm(b)
+    if len(a) != len(b) or not a:
+        return 0.0
+    norm_a = math.sqrt(math.fsum(value * value for value in a))
+    norm_b = math.sqrt(math.fsum(value * value for value in b))
+    denom = norm_a * norm_b
     if denom == 0:
         return 0.0
-    return float(np.dot(a, b) / denom)
+    return math.fsum(left * right for left, right in zip(a, b)) / denom
 
 
 def _keyword_overlap(candidate_text, known_command):

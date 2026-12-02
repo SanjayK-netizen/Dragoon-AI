@@ -10,9 +10,8 @@ import os
 import sys
 import time
 import unittest
+from statistics import median
 from unittest.mock import Mock, patch
-
-import numpy as np
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEST_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -147,7 +146,7 @@ class CandidateSafetyTests(unittest.TestCase):
 
     def test_arithmetic_always_uses_candidate_scoring(self):
         with patch("Core.candidates._generate_candidates", return_value=["calculate a math expression"] * 3) as generate:
-            with patch("Core.candidates._embed_batch", side_effect=lambda values: [np.zeros(64) for _ in values]):
+            with patch("Core.candidates._embed_batch", side_effect=lambda values: [[0.0] * 64 for _ in values]):
                 with patch("Core.candidates._log_low_confidence"):
                     result = generate_and_score("Calculate 47 times 23")
 
@@ -227,6 +226,17 @@ def _best_candidate(result):
     return candidates[index]
 
 
+def _percentile(values, percentile):
+    ordered = sorted(values)
+    if not ordered:
+        raise ValueError("percentile requires at least one value")
+    position = (len(ordered) - 1) * percentile / 100
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    fraction = position - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+
 def _evaluate_suite(clear_commands, ambiguous_commands, runs, latency_samples=None):
     clear_rates = []
     ambiguous_rates = []
@@ -286,11 +296,11 @@ def run_candidate_test(runs):
     print("\n=== MAIN SET SUMMARY ===")
     print(
         "Clear-rate min/median/max: "
-        f"{min(clear_rates):.1%}/{float(np.median(clear_rates)):.1%}/{max(clear_rates):.1%}"
+        f"{min(clear_rates):.1%}/{median(clear_rates):.1%}/{max(clear_rates):.1%}"
     )
     print(
         "Ambiguous-safe min/median/max: "
-        f"{min(ambiguous_rates):.1%}/{float(np.median(ambiguous_rates)):.1%}/"
+        f"{min(ambiguous_rates):.1%}/{median(ambiguous_rates):.1%}/"
         f"{max(ambiguous_rates):.1%}"
     )
     print(f"Total silent wrong-executions across {runs} runs: {silent_wrong_total}")
@@ -302,8 +312,8 @@ def run_candidate_test(runs):
     print("\n=== PER-COMMAND END-TO-END LATENCY (intent + candidates + embeddings) ===")
     for text, samples in latencies.items():
         print(
-            f"{text!r}: average={float(np.mean(samples)):.3f}s "
-            f"p95={float(np.percentile(samples, 95)):.3f}s"
+            f"{text!r}: average={sum(samples) / len(samples):.3f}s "
+            f"p95={_percentile(samples, 95):.3f}s"
         )
 
     intent_correct = 0
